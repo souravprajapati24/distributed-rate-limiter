@@ -81,7 +81,7 @@ jobs:
               --scripts '
                 set -e
 
-                cd /home/azureuser/rateguard
+                cd /home/azureuser/distributed-rate-limiter
 
                 echo "Pulling latest code from main..."
                 git fetch origin
