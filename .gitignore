@@ -19,7 +19,9 @@ target/
 *.ipr
 
 # Environment
-.env
+.env.prod
+.env.local
+*.env
 
 ### NetBeans ###
 /nbproject/private/
@@ -41,3 +43,6 @@ grafana_data/
 # Logs
 *.log
 logs/
+
+# Nginx SSL certs
+nginx/ssl/
