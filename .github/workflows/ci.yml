@@ -83,13 +83,28 @@ jobs:
 
                 REPO_DIR=/home/azureuser/distributed-rate-limiter
 
+                cd /home/azureuser
+
                 echo "Preparing deployment..."
-                rm -rf $REPO_DIR
-                git clone https://github.com/souravprajapati24/distributed-rate-limiter.git $REPO_DIR
+                if [ ! -d $REPO_DIR ]; then
+                  echo "Repository not found. Cloning..."
+                  git clone https://github.com/souravprajapati24/distributed-rate-limiter.git $REPO_DIR
+                fi
 
                 cd $REPO_DIR
-                git checkout main
 
+                echo "Pulling latest code from main..."
+                git config --global --add safe.directory $REPO_DIR
+                git fetch origin
+                git checkout main
+                git pull origin main
+
+                if [ ! -f .env.prod ]; then
+                  echo "ERROR: .env.prod is missing on VM"
+                  exit 1
+                fi
+
+                echo "Production environment file found."
                 echo "Rebuilding and restarting containers..."
                 docker compose \
                   -f docker-compose.yml \
