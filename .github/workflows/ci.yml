@@ -62,9 +62,6 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Azure Login
         uses: azure/login@v2
         with:
@@ -74,6 +71,8 @@ jobs:
         uses: azure/cli@v2
         with:
           inlineScript: |
+            set -e
+
             az vm run-command invoke \
               --resource-group rateguard-rg \
               --name rateguard-vm \
@@ -81,31 +80,54 @@ jobs:
               --scripts '
                 set -e
 
+                export HOME=/home/azureuser
+                export USER=azureuser
+
                 REPO_DIR=/home/azureuser/distributed-rate-limiter
 
-                cd /home/azureuser
+                echo "======================================"
+                echo "Starting RateGuard deployment"
+                echo "======================================"
 
-                echo "Preparing deployment..."
-                if [ ! -d $REPO_DIR ]; then
-                  echo "Repository not found. Cloning..."
-                  git clone https://github.com/souravprajapati24/distributed-rate-limiter.git $REPO_DIR
-                fi
-
-                cd $REPO_DIR
-
-                echo "Pulling latest code from main..."
-                git config --global --add safe.directory $REPO_DIR
-                git fetch origin
-                git checkout main
-                git pull origin main
-
-                if [ ! -f .env.prod ]; then
-                  echo "ERROR: .env.prod is missing on VM"
+                if [ ! -d "$REPO_DIR" ]; then
+                  echo "ERROR: Repository directory does not exist"
                   exit 1
                 fi
 
-                echo "Production environment file found."
+                cd "$REPO_DIR"
+
+                echo "Configuring Git..."
+                git config --global --add safe.directory "$REPO_DIR"
+
+                echo "Pulling latest code from main..."
+                git fetch origin main
+                git checkout main
+                git reset --hard origin/main
+
+                echo "Current commit:"
+                git rev-parse --short HEAD
+
+                echo "Checking production environment..."
+
+                if [ ! -f "$REPO_DIR/.env.prod" ]; then
+                  echo "ERROR: .env.prod is missing from VM"
+                  exit 1
+                fi
+
+                echo ".env.prod found."
+
+                echo "Validating Docker Compose configuration..."
+
+                docker compose \
+                  -f docker-compose.yml \
+                  -f docker-compose.prod.yml \
+                  --env-file .env.prod \
+                  config -q
+
+                echo "Docker Compose configuration valid."
+
                 echo "Rebuilding and restarting containers..."
+
                 docker compose \
                   -f docker-compose.yml \
                   -f docker-compose.prod.yml \
@@ -113,13 +135,37 @@ jobs:
                   up -d --build
 
                 echo "Waiting for application startup..."
-                sleep 15
+                sleep 20
 
                 echo "Container status:"
+
                 docker compose \
                   -f docker-compose.yml \
                   -f docker-compose.prod.yml \
                   ps
 
-                echo "✅ Deployment complete."
+                echo "Checking application container..."
+
+                if ! docker inspect --format="{{.State.Running}}" rl-app | grep -q true; then
+                  echo "ERROR: rl-app is not running"
+                  docker logs --tail 100 rl-app
+                  exit 1
+                fi
+
+                echo "rl-app is running."
+
+                echo "Checking HTTPS endpoint..."
+
+                if ! curl -fsS --max-time 15 \
+                  https://rateguard.souravp.tech/actuator/health > /dev/null; then
+                  echo "ERROR: Application health check failed"
+                  docker logs --tail 100 rl-app
+                  exit 1
+                fi
+
+                echo "Application health check passed."
+
+                echo "======================================"
+                echo "RateGuard deployment complete"
+                echo "======================================"
               '
