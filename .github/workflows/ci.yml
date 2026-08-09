@@ -1,8 +1,8 @@
-name: CI
+name: CI / CD
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main]
   pull_request:
     branches: [main]
 
@@ -36,7 +36,7 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
-      - name: Build and run full test suite (unit + integration)
+      - name: Build and run full test suite
         run: ./mvnw -B verify
         env:
           DB_URL: jdbc:postgresql://localhost:5432/ratelimiter_test
@@ -46,7 +46,7 @@ jobs:
       - name: Build Docker image
         run: docker build -t rate-limiter:${{ github.sha }} .
 
-      - name: Upload Surefire/Failsafe test reports
+      - name: Upload test reports
         uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -54,3 +54,35 @@ jobs:
           path: |
             target/surefire-reports/
             target/failsafe-reports/
+
+  deploy:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - name: Deploy to Azure VM via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.AZURE_VM_IP }}
+          username: azureuser
+          key: ${{ secrets.AZURE_SSH_PRIVATE_KEY }}
+          script: |
+            set -e
+            cd /home/azureuser/distributed-rate-limiter
+
+            echo "Pulling latest code..."
+            git pull origin main
+
+            echo "Rebuilding and restarting containers..."
+            docker compose \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              --env-file .env.prod \
+              up -d --build
+
+            echo "Waiting for health check..."
+            sleep 15
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml ps
+
+            echo "Deployment complete."
