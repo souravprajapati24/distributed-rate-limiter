@@ -81,12 +81,14 @@ jobs:
               --scripts '
                 set -e
 
-                cd /home/azureuser/distributed-rate-limiter
+                REPO_DIR=/home/azureuser/distributed-rate-limiter
 
-                echo "Pulling latest code from main..."
-                git fetch origin
+                echo "Preparing deployment..."
+                rm -rf $REPO_DIR
+                git clone https://github.com/souravprajapati24/distributed-rate-limiter.git $REPO_DIR
+
+                cd $REPO_DIR
                 git checkout main
-                git pull origin main
 
                 echo "Rebuilding and restarting containers..."
                 docker compose \
@@ -104,5 +106,5 @@ jobs:
                   -f docker-compose.prod.yml \
                   ps
 
-                echo "Deployment complete."
+                echo "✅ Deployment complete."
               '
