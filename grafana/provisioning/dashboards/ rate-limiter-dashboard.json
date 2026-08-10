@@ -43,7 +43,7 @@
       },
       "targets": [
         {
-          "expr": "100 * sum(rate(ratelimit_requests_denied_total[5m]))/( sum(rate(ratelimit_requests_allowed_total[5m])) or vector(0)+ sum(rate(ratelimit_requests_denied_total[5m])) or vector(0)+ sum(rate(ratelimit_requests_soft_warned_total[5m])) or vector(0))"
+          "expr": "100 * (sum(rate(ratelimit_requests_denied_total[5m])) or vector(0)) / ((sum(rate(ratelimit_requests_allowed_total[5m])) or vector(0)) + (sum(rate(ratelimit_requests_denied_total[5m])) or vector(0)) + (sum(rate(ratelimit_requests_soft_warned_total[5m])) or vector(0)))"
         }
       ],
       "fieldConfig": {
