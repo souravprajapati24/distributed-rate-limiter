@@ -5,12 +5,11 @@ import io.swagger.v3.oas.annotations.security.SecurityScheme;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.info.Contact;
 import io.swagger.v3.oas.models.info.Info;
-import io.swagger.v3.oas.models.info.License;
 import io.swagger.v3.oas.models.servers.Server;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
-import java.util.Arrays;
+import java.util.List;
 
 @Configuration
 @SecurityScheme(
@@ -26,39 +25,45 @@ public class OpenApiConfig {
     public OpenAPI customOpenAPI() {
         return new OpenAPI()
                 .info(new Info()
-                        .title("RateGuard API")
+                        .title("RateGuard - Distributed Rate Limiting & Quota Tier Enforcement System")
                         .version("1.0.0")
-                        .description(
-                                "Distributed Rate Limiting and Quota Management Platform\n\n" +
-                                        "### Key Features\n" +
-                                        "- Multi-tenant rate limiting with 4 algorithms (Fixed Window, Sliding Window, Token Bucket, Leaky Bucket)\n" +
-                                        "- Per-tenant and per-endpoint quota configuration\n" +
-                                        "- JWT-based authentication with role-based access control (ADMIN, OPERATOR)\n" +
-                                        "- Comprehensive audit logging and usage analytics\n" +
-                                        "- Redis-backed distributed enforcement with PostgreSQL persistence\n\n" +
-                                        "### Authentication\n" +
-                                        "All endpoints except `/api/v1/auth/login`, `/api/v1/test`, and `/actuator/**` require a valid JWT Bearer token.\n" +
-                                        "1. Call `POST /api/v1/auth/login` with credentials to obtain a token\n" +
-                                        "2. Include token in subsequent requests: `Authorization: Bearer <token>`\n\n" +
-                                        "### Roles\n" +
-                                        "- **ADMIN**: Full access to all operations (create, update, delete, suspend, rotate keys, etc.)\n" +
-                                        "- **OPERATOR**: Read-only access (view tenants, tiers, usage, audit logs)\n\n" +
-                                        "### Pagination\n" +
-                                        "Endpoints supporting pagination accept `page` (0-indexed, default: 0) and `size` (default: 20) query parameters.\n" +
-                                        "Responses include `totalElements`, `totalPages`, and `content` array.\n"
-                        )
+                        .description( "RateGuard is a production-grade, multi-tenant rate limiting and quota enforcement " +
+                                "platform designed for horizontally scaled services. It provides distributed request " +
+                                "control using Redis-backed atomic operations and supports four configurable enforcement " +
+                                "algorithms: Fixed Window, Sliding Window, Token Bucket, and Leaky Bucket.\n\n" +
+                                "### Platform Capabilities\n" +
+                                "- **Multi-Tenancy** - Independent rate limits, quota tiers, and policies per tenant\n" +
+                                "- **Distributed Enforcement** - Atomic Redis operations and Lua scripts for consistent " +
+                                "rate-limit decisions under concurrent load\n" +
+                                "- **Quota Management** - Configurable tiers, per-endpoint overrides, burst policies, " +
+                                "and soft-limit warnings\n" +
+                                "- **Tenant Administration** - Tenant registration, suspension, API key rotation, and lifecycle management\n" +
+                                "- **Audit & Analytics** - Asynchronous Kafka-based decision logging with PostgreSQL persistence\n" +
+                                "- **Observability** - Prometheus metrics and Grafana dashboards for monitoring enforcement and system performance\n\n" +
+                                "### Enforcement Algorithms\n" + "- **Fixed Window** - Efficient request counting within fixed time intervals\n" +
+                                "- **Sliding Window** - Rolling-window enforcement for improved request distribution\n" +
+                                "- **Token Bucket** - Sustained rate control with configurable burst capacity\n" +
+                                "- **Leaky Bucket** - Controlled request processing through a virtual queue model\n\n" +
+                                "### Authentication & Authorization\n" + "Protected API endpoints require a JWT Bearer token. Authenticate through " +
+                                "`POST /api/v1/auth/login` and use the returned token with the **Authorize** button " +
+                                "to access protected resources.\n\n" +
+                                "- **ADMIN** - Full administrative access to tenants, tiers, quotas, API keys, and operational controls\n" +
+                                "- **OPERATOR** - Read-only access to tenants, tiers, usage, and audit information\n\n" + "### Operational Visibility\n" +
+                                "RateGuard exposes metrics covering request throughput, allowed and denied requests, " +
+                                "soft-limit warnings, and Redis/Lua execution latency. Grafana dashboards provide " +
+                                "real-time visibility into rate-limit behavior and system performance." )
                         .contact(new Contact()
                                 .name("Support Team")
                                 .email("sourav7206672617@gmail.com")
                         )
 
                 )
-                .servers(Arrays.asList(
+                .servers(List.of(
                         new Server()
                                 .url("http://localhost:8080")
                                 .description("Local development server"),
                         new Server()
-                                .url("yet to add") // TODO : have to add production address
+                                .url("https://rateguard.souravp.tech")
                                 .description("Production server")
                 ));
     }
