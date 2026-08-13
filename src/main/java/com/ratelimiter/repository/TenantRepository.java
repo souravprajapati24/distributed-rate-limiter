@@ -29,5 +29,13 @@ public interface TenantRepository extends JpaRepository<Tenant, UUID> {
     @Query("SELECT t FROM Tenant t JOIN FETCH t.tier WHERE t.apiKeyHash = :apiKeyHash")
     Optional<Tenant> findByApiKeyHashWithTier(@Param("apiKeyHash") String apiKeyHash);
 
+    @Query("""
+    SELECT t
+    FROM Tenant t
+    JOIN FETCH t.tier
+    WHERE t.id = :tenantId
+""")
+    Optional<Tenant> findByIdWithTier(@Param("tenantId") UUID tenantId);
+
     boolean existsByEmail(String email);
 }
