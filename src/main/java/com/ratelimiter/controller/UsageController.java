@@ -100,7 +100,7 @@ public class UsageController {
     })
     @GetMapping("/{tenantId}")
     public ResponseEntity<UsageResponse> getCurrentUsage(@PathVariable UUID tenantId) {
-        Tenant tenant = tenantRepository.findById(tenantId)
+        Tenant tenant = tenantRepository.findByIdWithTier(tenantId)
                 .orElseThrow(() -> new TenantNotFoundException(tenantId));
 
         String algorithm = tenant.getTier().getAlgorithm().name();
