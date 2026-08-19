@@ -1,4 +1,4 @@
-# Distributed Rate Limiting & Quota Tier Enforcement System
+# RateGuard - Distributed Rate Limiting & Quota Tier Enforcement System
 
 A production-deployed, multi-tenant rate limiting and quota tier enforcement system built with Java 21 and Spring Boot. The system enforces tenant-specific API quotas using four Redis-backed algorithms, persists configuration and audit data in PostgreSQL, publishes audit events asynchronously through Kafka, and exposes operational metrics through Prometheus and Grafana.
 
