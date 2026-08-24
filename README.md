@@ -8,7 +8,8 @@ A production-deployed, multi-tenant rate limiting and quota tier enforcement sys
 **Grafana:** https://grafana.souravp.tech
 
 **Deployment window:** 09/08/2026 – 13/08/2026  
-**Production status:** Live and validated on Azure VM
+**Production status:** Offline / Decommissioned
+**Notes**:The deployment window closed on 13/08/2026. The application was successfully torn down to prevent unnecessary cloud resource consumption and stop credit usage.
 
 ---
 
