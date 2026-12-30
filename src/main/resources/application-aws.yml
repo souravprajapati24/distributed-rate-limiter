@@ -1,0 +1,32 @@
+spring:
+  kafka:
+    producer:
+      properties:
+        compression.type: lz4
+        batch.size: 65536
+        linger.ms: 5
+
+management:
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+  endpoints:
+    web:
+      exposure:
+        include: health, prometheus, info, metrics
+
+rate-limiter:
+  kafka:
+    replicas: 1
+  redis:
+    pool:
+      max-total: 128
+      max-idle: 64
+      min-idle: 16
+
+logging:
+  level:
+    com.ratelimiter: INFO
+    org.springframework.kafka: WARN

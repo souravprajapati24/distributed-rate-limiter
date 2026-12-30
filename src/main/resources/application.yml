@@ -7,9 +7,9 @@ spring:
       enabled: true
 
   datasource:
-    url:                  ${DB_URL:jdbc:postgresql://localhost:5432/ratelimiter_db}
-    username:             ${DB_USER:postgres}
-    password:             ${DB_PASS:postgres}
+    url:                  ${DB_URL}
+    username:             ${DB_USER}
+    password:             ${DB_PASS}
     driver-class-name:    org.postgresql.Driver
     hikari:
       pool-name:                  RateLimiterPool
@@ -45,8 +45,8 @@ spring:
 
   data:
     redis:
-      host:    ${REDIS_HOST:localhost}
-      port:    ${REDIS_PORT:6379}
+      host:    ${REDIS_HOST}
+      port:    ${REDIS_PORT}
       timeout: 2000ms
       lettuce:
         pool:
@@ -56,7 +56,7 @@ spring:
           max-wait:    2000ms
 
   kafka:
-    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    bootstrap-servers: ${KAFKA_BOOTSTRAP}
     producer:
       key-serializer:   org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
@@ -125,7 +125,7 @@ rate-limiter:
       dlt: rate-limit-dlt-handler
 
   jwt:
-    secret: ${JWT_SECRET:this-is-a-test-secret-key-that-is-at-least-32-characters-long}
+    secret: ${JWT_SECRET}
     expiration-ms: 28800000
 
 logging:

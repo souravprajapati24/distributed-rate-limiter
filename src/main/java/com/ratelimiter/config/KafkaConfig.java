@@ -24,12 +24,14 @@ public class KafkaConfig {
     @Value("${rate-limiter.kafka.topics.audit-dlt}")
     private String auditDltTopic;
 
+    @Value("${rate-limiter.kafka.replicas:1}")
+    private int replicas;
 
     @Bean
     public NewTopic rateLimitAuditTopic() {
         return TopicBuilder.name(auditTopic)
                 .partitions(6)
-                .replicas(1)
+                .replicas(replicas)
                 .config("retention.ms", String.valueOf(java.time.Duration.ofDays(7).toMillis()))
                 .config("cleanup.policy", "delete")
                 .build();
@@ -40,7 +42,7 @@ public class KafkaConfig {
     public NewTopic rateLimitAuditDltTopic() {
         return TopicBuilder.name(auditDltTopic)
                 .partitions(1)
-                .replicas(1)
+                .replicas(replicas)
                 .config("retention.ms", String.valueOf(java.time.Duration.ofDays(30).toMillis()))
                 .config("cleanup.policy", "delete")
                 .build();

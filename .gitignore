@@ -43,6 +43,3 @@ grafana_data/
 # Logs
 *.log
 logs/
-
-# Nginx SSL certs
-nginx/ssl/

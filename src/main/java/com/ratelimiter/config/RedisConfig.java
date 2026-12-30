@@ -24,6 +24,15 @@ public class RedisConfig {
     @Value("${spring.data.redis.port}")
     private int redisPort;
 
+    @Value("${rate-limiter.redis.pool.max-total:50}")
+    private int maxTotal;
+
+    @Value("${rate-limiter.redis.pool.max-idle:20}")
+    private int maxIdle;
+
+    @Value("${rate-limiter.redis.pool.min-idle:5}")
+    private int minIdle;
+
     @Bean
     public LettuceConnectionFactory redisConnectionFactory() {
         RedisStandaloneConfiguration serverConfig =
@@ -44,9 +53,9 @@ public class RedisConfig {
     private GenericObjectPoolConfig<StatefulConnection<?,?>> buildPoolConfig() {
         GenericObjectPoolConfig<StatefulConnection<?,?>> poolConfig = new GenericObjectPoolConfig<>();
 
-        poolConfig.setMaxTotal(50);
-        poolConfig.setMaxIdle(20);
-        poolConfig.setMinIdle(5);
+        poolConfig.setMaxTotal(maxTotal);
+        poolConfig.setMaxIdle(maxIdle);
+        poolConfig.setMinIdle(minIdle);
         poolConfig.setMaxWait(Duration.ofMillis(2000));
 
         poolConfig.setTestOnBorrow(true);
