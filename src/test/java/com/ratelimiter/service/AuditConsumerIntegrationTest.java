@@ -57,6 +57,10 @@ class AuditConsumerIntegrationTest {
         registry.add("spring.data.redis.host", redis::getHost);
         registry.add("spring.data.redis.port", () -> redis.getMappedPort(6379));
         registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers);
+        registry.add(
+                "JWT_SECRET",
+                () -> "this-is-a-test-secret-key-that-is-at-least-32-characters-long"
+        );
     }
 
     @Autowired

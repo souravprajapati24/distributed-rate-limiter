@@ -1,0 +1,6 @@
+FROM grafana/grafana:latest
+
+COPY grafana/provisioning-aws/datasources/ /etc/grafana/provisioning/datasources/
+COPY grafana/provisioning-aws/dashboards/ /etc/grafana/provisioning/dashboards/
+
+EXPOSE 3000
