@@ -169,7 +169,11 @@
             <version>2.2.2</version>
             <scope>test</scope>
         </dependency>
-    </dependencies>
+            <dependency>
+            <groupId>software.amazon.msk</groupId>
+            <artifactId>aws-msk-iam-auth</artifactId>
+        </dependency>
+</dependencies>
 
     <dependencyManagement>
         <dependencies>
