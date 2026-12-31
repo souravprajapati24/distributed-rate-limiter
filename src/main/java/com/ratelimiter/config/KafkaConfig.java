@@ -12,6 +12,7 @@ import org.springframework.util.backoff.FixedBackOff;
 import com.ratelimiter.dto.internal.AuditEvent;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
+import org.springframework.context.annotation.Profile;
 
 
 @Slf4j
@@ -28,6 +29,7 @@ public class KafkaConfig {
     private int replicas;
 
     @Bean
+    @Profile("!aws")
     public NewTopic rateLimitAuditTopic() {
         return TopicBuilder.name(auditTopic)
                 .partitions(6)
@@ -39,6 +41,7 @@ public class KafkaConfig {
 
 
     @Bean
+    @Profile("!aws")
     public NewTopic rateLimitAuditDltTopic() {
         return TopicBuilder.name(auditDltTopic)
                 .partitions(1)
