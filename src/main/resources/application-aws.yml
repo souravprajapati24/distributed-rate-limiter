@@ -11,6 +11,8 @@ spring:
         compression.type: lz4
         batch.size: 65536
         linger.ms: 5
+        request.timeout.ms: 30000
+        delivery.timeout.ms: 120000
 
 management:
   endpoint:
