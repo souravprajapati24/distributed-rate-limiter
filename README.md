@@ -1,16 +1,16 @@
 # RateGuard - Distributed Rate Limiting & Quota Tier Enforcement System
 
-A production-deployed, multi-tenant rate limiting and quota tier enforcement system built with Java 21 and Spring Boot. The system enforces tenant-specific API quotas using four Redis-backed algorithms, persists configuration and audit data in PostgreSQL, publishes audit events asynchronously through Kafka, and exposes operational metrics through Prometheus and Grafana.
+A multi-tenant rate limiting and quota tier enforcement system built with Java 21 and Spring Boot, deployed on AWS (ECS Fargate). The system enforces tenant-specific API quotas using four Redis-backed algorithms, persists configuration and audit data in PostgreSQL, publishes audit events asynchronously through Kafka, and exposes operational metrics through Prometheus and Grafana.
 
-**Repository:** https://github.com/souravprajapati24/distributed-rate-limiter  
-**Production API:** https://rateguard.souravp.tech/  
-**Swagger / OpenAPI:** https://rateguard.souravp.tech/swagger-ui/index.html  
-**Grafana:** https://grafana.souravp.tech
+**Repository:** https://github.com/souravprajapati24/distributed-rate-limiter
 
-**Deployment window:** 09/08/2026 – 13/08/2026  
-**Production status:** Offline / Decommissioned
-**Notes**:The deployment window closed on 13/08/2026. The application was successfully torn down to prevent unnecessary cloud resource consumption and stop credit usage.
-
+**Deployment:** AWS, `ap-south-1` (Mumbai): Application Load Balancer, ECS Fargate, RDS, ElastiCache, MSK
+**Deployment type:** Temporary demonstration environment  
+**Deployment status:** Decommissioned after demonstration and load testing.
+The source code, deployment configuration, and benchmark evidence (result
+files and k6 and Grafana screenshots) remain available in this repository.  
+**Benchmark highlight:** 1,464 req/s at 300 VUs, p95 240 ms, 0% HTTP failures (2 min 40 s run)
+ 
 ---
 
 ## Table of Contents
@@ -23,6 +23,7 @@ A production-deployed, multi-tenant rate limiting and quota tier enforcement sys
 - [Request Enforcement Flow](#request-enforcement-flow)
 - [Multi-Tenant Configuration](#multi-tenant-configuration)
 - [Redis Design](#redis-design)
+- [Why Lua Scripts?](#why-lua-scripts)
 - [PostgreSQL and Flyway](#postgresql-and-flyway)
 - [Kafka Audit Pipeline](#kafka-audit-pipeline)
 - [Security](#security)
@@ -32,12 +33,14 @@ A production-deployed, multi-tenant rate limiting and quota tier enforcement sys
 - [Environment Configuration](#environment-configuration)
 - [Running Tests](#running-tests)
 - [Load Testing](#load-testing)
-- [Production Deployment](#production-deployment)
+- [AWS Deployment](#aws-deployment)
 - [CI/CD](#cicd)
-- [Production Validation](#production-validation)
+- [AWS Benchmark Results](#aws-benchmark-results)
+- [Local Validation](#local-validation)
 - [Project Structure](#project-structure)
 - [Engineering Decisions](#engineering-decisions)
-- [Limitations and Scope](#limitations-and-scope)
+- [Algorithm Trade-offs](#algorithm-trade-offs)
+- [Limitations and Production Gaps](#limitations-and-production-gaps)
 - [License](#license)
 
 ---
@@ -46,103 +49,85 @@ A production-deployed, multi-tenant rate limiting and quota tier enforcement sys
 
 Rate limiting is a distributed-systems problem when multiple application instances need to enforce the same quota.
 
-An instance-local counter such as a Java `HashMap` or `ConcurrentHashMap` works only inside one JVM. Once the application is horizontally scaled, different instances can make independent decisions for the same tenant.
+An instance-local counter such as a Java `HashMap` or `ConcurrentHashMap` works only inside one JVM. Once the application is horizontally scaled, different instances can make independent decisions for the same tenant. This also exposes a shared platform to the noisy-neighbour problem, where one tenant consumes a disproportionate share of backend capacity.
 
 This platform moves the enforcement state to Redis and executes the rate-limit decision through Redis Lua scripts. The decision is therefore made against shared state and the critical read-modify-write operations are executed atomically by Redis.
 
 PostgreSQL is intentionally kept out of the request enforcement hot path. It stores tenant configuration, quota tiers, overrides, API-key rotation history, audit records, and usage summaries. Redis stores the state required for real-time enforcement and also caches tenant configuration.
 
 Kafka decouples audit-event publication from audit persistence so that PostgreSQL writes do not have to happen synchronously inside the request enforcement path.
-
+ 
 ---
 
 ## Architecture
 
+### Request flow
+
 ```text
-                         ┌─────────────────────────┐
-                         │       Client / k6        │
-                         └────────────┬────────────┘
-                                      │ HTTPS
-                                      ▼
-                         ┌─────────────────────────┐
-                         │   NGINX Reverse Proxy   │
-                         │   TLS termination       │
-                         │   Login request limit   │
-                         └────────────┬────────────┘
-                                      │ HTTP
-                                      ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                       Spring Boot Application                   │
-│                                                                 │
-│  JWT Security → RateLimitFilter → Tenant Resolution             │
-│                              │                                  │
-│                              ▼                                  │
-│                     Tenant Config Cache                         │
-│                              │                                  │
-│                  ┌───────────┴───────────┐                      │
-│                  │                       │                      │
-│              Redis HIT              Redis MISS                  │
-│                  │                       │                      │
-│                  │                 PostgreSQL                   │
-│                  │                       │                      │
-│                  └───────────┬───────────┘                      │
-│                              ▼                                  │
-│                     AlgorithmSelector                           │
-│                              │                                  │
-│          ┌───────────┬───────┼────────┬────────────┐            │
-│          ▼           ▼       ▼        ▼            │            │
-│       Fixed       Sliding  Token    Leaky          │            │
-│       Window      Window   Bucket   Bucket          │            │
-│          └───────────┴───────┼────────┴─────────────┘            │
-│                              ▼                                  │
-│                       Redis Lua Script                          │
-│                              │                                  │
-│                    ALLOW / DENY decision                        │
-│                              │                                  │
-│                ┌─────────────┴─────────────┐                    │
-│                ▼                           ▼                    │
-│          HTTP response              Async audit event            │
-│                │                           │                    │
-└────────────────┼───────────────────────────┼────────────────────┘
-                 │                           ▼
-                 │                    ┌─────────────┐
-                 │                    │    Kafka    │
-                 │                    └──────┬──────┘
-                 │                           ▼
-                 │                    ┌─────────────┐
-                 │                    │ Audit       │
-                 │                    │ Consumer    │
-                 │                    └──────┬──────┘
-                 │                           ▼
-                 │                    ┌─────────────┐
-                 │                    │ PostgreSQL  │
-                 │                    │ Audit Log   │
-                 │                    └─────────────┘
-                 │
-                 ▼
-        Prometheus / Grafana
+                      ┌──────────────────────┐
+                      │     Client / k6      │
+                      └──────────┬───────────┘
+                                 │ HTTP :80
+                                 ▼
+                      ┌──────────────────────┐
+                      │ Application Load     │
+                      │ Balancer (public)    │
+                      └──────────┬───────────┘
+                                 │ HTTP :8080 (IP targets)
+                                 ▼
+┌──────────────────────────────────────────────────────────────┐
+│      Spring Boot on ECS Fargate (2 tasks, private subnets)   │
+│                                                              │
+│  JWT Security → RateLimitFilter → Tenant Resolution          │
+│                                │                             │
+│                                ▼                             │
+│     Tenant Config Cache (Redis HIT, or MISS → PostgreSQL)    │
+│                                │                             │
+│                                ▼                             │
+│                        AlgorithmSelector                     │
+│                                │                             │
+│        Fixed Window │ Sliding Window │ Token │ Leaky Bucket  │
+│                                │                             │
+│                                ▼                             │
+│                  Redis Lua Script (ElastiCache)              │
+│                                │                             │
+│                      ALLOW / DENY decision                   │
+│                     ┌──────────┴──────────┐                  │
+│                     ▼                     ▼                  │
+│               HTTP response       Async audit event          │
+└───────────────────────────────────────────┼──────────────────┘
+                                            ▼
+                                      Amazon MSK
+                                            │
+                                            ▼
+                               Audit Consumer (+ DLT)
+                                            │
+                                            ▼
+                                  RDS PostgreSQL
 ```
 
-### Production topology
+### AWS topology
 
-The current production deployment runs on an Azure VM using Docker Compose. NGINX provides the public HTTPS entry point and reverse-proxies traffic to the Spring Boot application and Grafana.
+```text
+VPC 10.0.0.0/16 (3 public + 3 private subnets across 3 AZs)
+ 
+Public subnets
+  ├── Application Load Balancer (2 AZs)
+  └── NAT Gateway (single)
+ 
+Private subnets
+  ├── ECS Fargate: rateguard-backend (2 tasks)
+  ├── ECS Fargate: Prometheus :9090 ──scrapes──► app.rg.local
+  ├── ECS Fargate: Grafana :3000 ─────queries──► prometheus.rg.local
+  ├── RDS for PostgreSQL (Multi-AZ)
+  ├── ElastiCache for Redis OSS (primary + replica)
+  └── MSK (2 brokers, KRaft)
+ 
+Supporting services: ECR · Cloud Map · CloudWatch · IAM · Secrets Manager · SSM
+```
 
-Production services:
-
-- Azure VM
-- NGINX
-- Spring Boot
-- PostgreSQL 15
-- Redis 7
-- Apache Kafka
-- Zookeeper
-- Prometheus
-- Grafana
-- Docker Compose
-- HTTPS/TLS
-
-The production Compose configuration keeps internal services off public host ports and exposes the public entry points through NGINX.
-
+Only the load balancer is public. Backend tasks, data services, and monitoring have no public access.
+ 
 ---
 
 ## Core Features
@@ -208,19 +193,20 @@ The production Compose configuration keeps internal services off public host por
 - Tenant-cache hit/miss metrics
 - Allowed/denied decision metrics
 - Soft-warning metrics
-- Dashboard provisioned through Docker Compose
+- Provisioned Grafana dashboard
+- CloudWatch infrastructure metrics and container logs
 
-### Production Operations
+### Cloud and Operations
 
 - Dockerized application
 - Docker Compose local stack
-- Production Docker Compose override
-- NGINX reverse proxy
-- HTTPS/TLS
-- Login endpoint protection at NGINX
-- Public Prometheus endpoint blocked by NGINX
-- GitHub Actions build/test/deploy pipeline
-- Azure VM deployment
+- ECS Fargate deployment behind an Application Load Balancer
+- ECS deployment circuit breaker with rollback
+- Private container images in Amazon ECR
+- Private service discovery through AWS Cloud Map
+- IAM authentication and TLS for Kafka
+- Secrets injected from AWS Secrets Manager
+- GitHub Actions build and test pipeline
 
 ---
 
@@ -254,12 +240,12 @@ The configured burst multiplier determines the bucket capacity.
 ### Leaky Bucket
 
 The leaky bucket stores queue state in Redis and drains at the configured leak rate. This is useful when the objective is to smooth admission toward a downstream service rather than simply count requests over a time window.
-
+ 
 ---
 
 ## Active Quota Tiers
 
-The following tiers are currently seeded in the running system.
+The following tiers are seeded by the database migrations.
 
 | Tier | Algorithm | Limit | Window | Burst | Limit Type |
 |---|---|---:|---:|---:|---|
@@ -276,7 +262,7 @@ The following tiers are currently seeded in the running system.
 A `SOFT` limit does not reject the request when the configured threshold is exceeded. The event is recorded as a soft-warning decision and the request continues.
 
 A `HARD` limit rejects an exceeded request with `429 Too Many Requests`.
-
+ 
 ---
 
 ## Request Enforcement Flow
@@ -297,6 +283,8 @@ For a protected request:
 
 PostgreSQL is therefore not queried for every rate-limit decision when the tenant configuration is already cached.
 
+Response headers: `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, `X-RateLimit-Algorithm`, and `Retry-After` on `429` responses.
+ 
 ---
 
 ## Multi-Tenant Configuration
@@ -318,85 +306,21 @@ tenant:config:<api-key-hash>
 The configured cache TTL is **30 seconds**.
 
 Configuration changes invalidate the relevant cache entry so that subsequent requests do not continue using stale configuration until the normal TTL expires.
-
+ 
 ---
 
 ## Redis Design
 
-Redis is used for both tenant configuration caching and runtime rate-limit state.
+Redis is used for both tenant configuration caching and runtime rate-limit state. Every application task connects to the same primary endpoint, so all instances observe the same counters and bucket state.
 
-### Tenant configuration cache
-
-```text
-tenant:config:<api-key-hash>
-```
-
-Value:
-
-```text
-Serialized TenantConfigCache JSON
-```
-
-TTL:
-
-```text
-30 seconds
-```
-
-### Fixed Window
-
-```text
-rl:fw:<tenant-id>:<endpoint>:<window-start>
-```
-
-Data type:
-
-```text
-STRING
-```
-
-### Sliding Window
-
-```text
-rl:sw:<tenant-id>:<endpoint>
-```
-
-Data type:
-
-```text
-SORTED SET
-```
-
-Scores represent request timestamps.
-
-### Token Bucket
-
-```text
-rl:tb:<tenant-id>:<endpoint>
-```
-
-Data type:
-
-```text
-HASH
-```
-
-The hash stores token state and the timestamp required for lazy refill.
-
-### Leaky Bucket
-
-```text
-rl:lb:<tenant-id>:<endpoint>
-```
-
-Data type:
-
-```text
-HASH
-```
-
-The hash stores queue state and the timestamp required for leak calculations.
-
+| Purpose | Key | Data type | Notes |
+|---|---|---|---|
+| Tenant config cache | `tenant:config:<api-key-hash>` | Serialized `TenantConfigCache` JSON | TTL 30 seconds |
+| Fixed Window | `rl:fw:<tenant-id>:<endpoint>:<window-start>` | STRING | Counter per window |
+| Sliding Window | `rl:sw:<tenant-id>:<endpoint>` | SORTED SET | Scores are request timestamps |
+| Token Bucket | `rl:tb:<tenant-id>:<endpoint>` | HASH | Token state and last-refill timestamp |
+| Leaky Bucket | `rl:lb:<tenant-id>:<endpoint>` | HASH | Queue state and last-leak timestamp |
+ 
 ---
 
 ## Why Lua Scripts?
@@ -422,7 +346,7 @@ src/main/resources/lua/
 ├── token_bucket.lua
 └── leaky_bucket.lua
 ```
-
+ 
 ---
 
 ## PostgreSQL and Flyway
@@ -465,6 +389,8 @@ ddl-auto=validate
 
 so Hibernate validates the schema rather than creating or modifying it.
 
+The local stack runs PostgreSQL 15. The AWS deployment used Amazon RDS for PostgreSQL 16.16.
+ 
 ---
 
 ## Kafka Audit Pipeline
@@ -472,28 +398,11 @@ so Hibernate validates the schema rather than creating or modifying it.
 Rate-limit decisions can produce audit events without making PostgreSQL persistence part of the synchronous enforcement path.
 
 ```text
-RateLimitFilter
-      │
-      ▼
-AuditEventPublisher
-      │
-      ▼
-Kafka topic: rate-limit-audit
-      │
-      ▼
-AuditConsumer
-      │
-      ▼
-PostgreSQL rate_limit_audit_log
+RateLimitFilter → AuditEventPublisher → Kafka topic: rate-limit-audit
+                → AuditConsumer → PostgreSQL rate_limit_audit_log
 ```
 
-The application also configures:
-
-```text
-rate-limit-audit-dlt
-```
-
-for failed audit processing.
+Failed audit processing is routed to `rate-limit-audit-dlt`.
 
 Kafka producer configuration includes:
 
@@ -509,6 +418,17 @@ The consumer uses:
 - consumer group `rate-limit-audit-consumer`
 - concurrency of 3
 
+An event is intended to be persisted to PostgreSQL before it is acknowledged.
+
+### Topics on Amazon MSK
+
+| Topic | Partitions | Replication factor | Retention | Purpose |
+|---|---:|---:|---|---|
+| `rate-limit-audit` | 6 | 1 | 7 days | Allow/deny audit events |
+| `rate-limit-audit-dlt` | 1 | 1 | 30 days | Failed audit events |
+
+Topics were provisioned explicitly; auto-creation is disabled in the AWS profile. A replication factor of 1 was a deliberate demo choice, so topic data is **not** redundant across brokers.
+ 
 ---
 
 ## Security
@@ -525,9 +445,7 @@ The application does not use the plaintext API key as the database lookup value.
 
 ### JWT authentication
 
-Administrative APIs use stateless JWT authentication.
-
-The login endpoint is:
+Administrative APIs use stateless JWT authentication. The login endpoint is:
 
 ```http
 POST /api/v1/auth/login
@@ -561,36 +479,49 @@ GET  /api/v1/test
 /actuator/**
 ```
 
-The production NGINX configuration additionally blocks the public Prometheus endpoint.
+`/actuator/**` is permitted at the application level. Restrict it at the network or application layer before any non-demo use.
+
+### Network security
+
+| Component | Inbound access |
+|---|---|
+| Load balancer | Public HTTP 80 (a 443 rule exists, but no HTTPS listener is configured) |
+| Backend tasks | 8080 from the load balancer and monitoring |
+| RDS | 5432 from backend and temporary admin access |
+| ElastiCache | 6379 from backend |
+| MSK | 9098 from backend |
+| Monitoring | 9090 internally; 3000 and 9090 through SSM port forwarding |
+
+### AWS identity and secrets
+
+- The ECS execution role handles image pulls, log delivery, and secret retrieval.
+- A separate task role grants the application MSK access scoped to the project's cluster and topics.
+- AWS Secrets Manager holds the database credential and application secrets.
+- Administrative access used SSM Session Manager through a temporary private host with no public IP and no inbound SSH.
+
+### Transport security
+
+- Kafka traffic uses TLS with IAM SASL authentication.
+- RDS and ElastiCache are encrypted at rest.
+- The public endpoint is **HTTP only**, and Redis in-transit encryption is disabled. Do not send real credentials or sensitive data to this deployment.
 
 ### Credential handling
 
-Credentials must not be committed to Git.
-
-Use environment variables or the production `.env.prod` file for:
-
-- PostgreSQL credentials
-- Grafana credentials
-- JWT secret
-- tenant API keys used by load tests
-
-Credential values are intentionally not documented in this README.
-
+Credentials must not be committed to Git. Use environment variables locally and Secrets Manager on AWS for database credentials, the Grafana password, the JWT secret, and other secrets.
+ 
 ---
 
 ## Observability
 
-Prometheus scrapes:
+### Prometheus
 
-```text
-/actuator/prometheus
-```
+Prometheus scrapes `/actuator/prometheus` every **5 seconds**. On AWS it runs as a private Fargate service, discovers backend tasks through `app.rg.local` (refreshed every 10 seconds), uses a 4-second scrape timeout, and retains data for 2 days.
 
-with a configured scrape interval of **5 seconds** for the rate-limiter application.
+### Grafana
 
-Grafana is provisioned with the project's Prometheus datasource and rate-limiter dashboard.
+Grafana is provisioned with the project's Prometheus datasource and rate-limiter dashboard. On AWS it runs as a private Fargate service, accessed through SSM port forwarding.
 
-The verified dashboard includes panels for:
+The dashboard includes panels for:
 
 - Request rate by algorithm
 - Denial rate
@@ -599,21 +530,23 @@ The verified dashboard includes panels for:
 - Tenant configuration cache hit rate
 - Redis failover events
 
-The Grafana dashboard is currently available in production at:
+### CloudWatch
 
-https://grafana.souravp.tech
+| Source | Metrics reviewed or targeted |
+|---|---|
+| ECS / Container Insights | CPU, memory, task and container insights |
+| Application Load Balancer | Request count, response time, healthy hosts, 5XX count |
+| RDS | CPU, connections, free storage, read/write latency |
+| ElastiCache | CPU, memory usage, connections, hits, misses, evictions |
+| MSK | Broker traffic and health |
 
-Authentication is required.
-
+Container logs go to `/rateguard/backend`, `/rateguard/prometheus`, and `/rateguard/grafana`, each retained for 7 days.
+ 
 ---
 
 ## REST API
 
-The API is versioned under:
-
-```text
-/api/v1
-```
+The API is versioned under `/api/v1`.
 
 ### Authentication
 
@@ -631,6 +564,7 @@ The API is versioned under:
 | `PATCH` | `/api/v1/tenants/{id}/tier` | Assign quota tier |
 | `POST` | `/api/v1/tenants/{id}/suspend` | Suspend tenant |
 | `POST` | `/api/v1/tenants/{id}/reactivate` | Reactivate tenant |
+| `POST` | `/api/v1/tenants/{id}/reset` | Reset tenant |
 | `POST` | `/api/v1/tenants/{id}/rotate-key` | Rotate tenant API key |
 | `POST` | `/api/v1/tenants/{id}/overrides` | Create quota override |
 | `GET` | `/api/v1/tenants/{id}/overrides` | List active overrides |
@@ -652,13 +586,7 @@ The API is versioned under:
 | `GET` | `/api/v1/usage/{tenantId}` | Read current tenant usage |
 | `GET` | `/api/v1/usage/{tenantId}/history` | Read paginated usage history |
 
-Usage history supports:
-
-- `granularity`
-- `from`
-- `to`
-- `page`
-- `size`
+Usage history supports `granularity`, `from`, `to`, `page`, and `size`.
 
 ### Audit
 
@@ -666,38 +594,30 @@ Usage history supports:
 |---|---|---|
 | `GET` | `/api/v1/audit` | Query paginated audit events |
 
-Audit queries support:
+Audit queries support `tenantId`, `decision`, `from`, `to`, `page`, and `size`.
 
-- `tenantId`
-- `decision`
-- `from`
-- `to`
-- `page`
-- `size`
+### Health and metrics
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `GET` | `/actuator/health` | Health check (used by the load balancer) |
+| `GET` | `/actuator/prometheus` | Prometheus metrics |
 
 ### Rate-limit test endpoint
 
-```http
-GET /api/v1/test
-```
-
 This endpoint is intentionally available without JWT authentication so that rate-limit behavior can be tested directly with a tenant API key.
-
-Example:
 
 ```bash
 curl -i \
   -H "X-Api-Key: <TENANT_API_KEY>" \
-  https://rateguard.souravp.tech/api/v1/test
+  http://<ALB_DNS_NAME>/api/v1/test
 ```
-
+ 
 ---
 
 ## Local Development
 
 ### Prerequisites
-
-Install:
 
 - Java 21
 - Docker
@@ -716,8 +636,6 @@ cd distributed-rate-limiter
 
 ### Configure environment variables
 
-Copy the environment template:
-
 ```bash
 cp env.example .env
 ```
@@ -728,29 +646,27 @@ On Windows PowerShell:
 Copy-Item env.example .env
 ```
 
-Populate the required values in `.env`.
-
-The application reads:
+Populate the required values in `.env`. The application reads:
 
 ```text
 POSTGRES_DB
 POSTGRES_USER
 POSTGRES_PASSWORD
-
+ 
 DB_URL
 DB_USER
 DB_PASS
-
+ 
 REDIS_HOST
 REDIS_PORT
-
+ 
 KAFKA_BOOTSTRAP
-
+ 
 GRAFANA_ADMIN_USER
 GRAFANA_ADMIN_PASSWORD
-
+ 
 SPRING_PROFILES_ACTIVE
-
+ 
 JWT_SECRET
 ```
 
@@ -762,27 +678,12 @@ Do not commit `.env`.
 docker compose up -d --build
 ```
 
-This starts:
+This starts PostgreSQL, Redis, Zookeeper, Kafka, Prometheus, Grafana, and the Spring Boot application.
 
-```text
-PostgreSQL
-Redis
-Zookeeper
-Kafka
-Prometheus
-Grafana
-Spring Boot application
-```
-
-### Check containers
+### Check containers and application health
 
 ```bash
 docker compose ps
-```
-
-### Check application health
-
-```bash
 curl http://localhost:8080/actuator/health
 ```
 
@@ -796,13 +697,13 @@ Expected healthy status:
 
 ```text
 Spring Boot: http://localhost:8080
-Swagger UI: http://localhost:8080/swagger-ui/index.html
-Prometheus: http://localhost:9090
-Grafana: http://localhost:3000
-PostgreSQL: localhost:5432
-Redis: localhost:6379
-Kafka: localhost:9092
-Zookeeper: localhost:2181
+Swagger UI:  http://localhost:8080/swagger-ui/index.html
+Prometheus:  http://localhost:9090
+Grafana:     http://localhost:3000
+PostgreSQL:  localhost:5432
+Redis:       localhost:6379
+Kafka:       localhost:9092
+Zookeeper:   localhost:2181
 ```
 
 ### Stop the stack
@@ -816,37 +717,22 @@ To also remove persistent Docker volumes:
 ```bash
 docker compose down -v
 ```
-
+ 
 ---
 
 ## Environment Configuration
 
-The repository includes:
-
-```text
-env.example
-```
-
-The file documents the environment-variable names without storing secrets.
+The repository includes `env.example`, which documents the environment-variable names without storing secrets.
 
 For local development, the default Spring configuration also provides development defaults for the database, Redis, Kafka, and JWT settings. For any shared or production environment, explicitly configure the environment variables instead of relying on defaults.
 
-The production deployment uses a separate `.env.prod` file on the Azure VM. That file is not stored in Git.
-
+On AWS, configuration is supplied through the ECS task definition, with secrets referenced from Secrets Manager. The AWS application profile configures Kafka with `SASL_SSL` and `AWS_MSK_IAM` using `aws-msk-iam-auth` 2.4.0.
+ 
 ---
 
 ## Running Tests
 
-The project uses JUnit 5 and Testcontainers.
-
-Testcontainers dependencies include:
-
-- PostgreSQL
-- Kafka
-- Redis
-- JUnit Jupiter
-
-Run the complete Maven verification lifecycle:
+The project uses JUnit 5 and Testcontainers (PostgreSQL, Kafka, Redis, JUnit Jupiter).
 
 ```bash
 ./mvnw verify
@@ -860,76 +746,35 @@ On Windows:
 
 ### Test coverage in the repository
 
-The current test suite covers:
+**Algorithm tests:** Fixed Window, Sliding Window, Token Bucket, Leaky Bucket, concurrent enforcement, tenant/endpoint isolation, Fixed Window boundary-burst behavior, and Sliding Window comparison.
 
-#### Algorithm tests
+**Security tests:** successful JWT login, invalid credentials, unknown user, missing JWT, valid admin JWT, expired JWT, authorization checks, protected registration, and rate-limited endpoint with API key authentication.
 
-- Fixed Window
-- Sliding Window
-- Token Bucket
-- Leaky Bucket
-- Concurrent enforcement
-- Tenant/endpoint isolation
-- Fixed Window boundary-burst behavior
-- Sliding Window comparison
-
-#### Security tests
-
-- Successful JWT login
-- Invalid credentials
-- Unknown user
-- Missing JWT
-- Valid admin JWT
-- Expired JWT
-- Authorization checks
-- Protected registration
-- Rate-limited endpoint with API key authentication
-
-#### End-to-end algorithm selection
-
-The test suite verifies that seeded tiers select the intended algorithm:
+**End-to-end algorithm selection:** the test suite verifies that seeded tiers select the intended algorithm, and that tenants using different algorithms do not interfere with each other's enforcement state.
 
 ```text
-FREE               → FIXED_WINDOW
-STARTER            → SLIDING_WINDOW
+FREE                → FIXED_WINDOW
+STARTER             → SLIDING_WINDOW
 GROWTH              → TOKEN_BUCKET
 INTERNAL_DOWNSTREAM → LEAKY_BUCKET
 ```
 
-It also verifies that tenants using different algorithms do not interfere with each other's enforcement state.
-
-#### Redis failure behavior
-
-Integration tests cover both configured failure strategies:
+**Redis failure behavior:** integration tests cover both configured failure strategies.
 
 ```text
 OPEN   → requests are allowed through when Redis is unavailable
 CLOSED → requests return service-unavailable behavior when Redis is unavailable
 ```
 
-#### Audit pipeline
-
-The Kafka-to-PostgreSQL audit consumer has an integration test covering persistence of published audit events.
-
+**Audit pipeline:** an integration test covers persistence of published audit events by the Kafka-to-PostgreSQL consumer.
+ 
 ---
 
 ## Load Testing
 
-The repository contains:
+The repository contains `loadtest/enforcement.js`. The script randomly selects among four configured tenant API keys and sends requests to `/api/v1/test`. It accepts both `200` and `429` as valid rate-limiter outcomes and verifies that the `X-RateLimit-Algorithm` header is present.
 
-```text
-loadtest/enforcement.js
-```
-
-The script randomly selects among four configured tenant API keys and sends requests to:
-
-```text
-/api/v1/test
-```
-
-It accepts both `200` and `429` as valid rate-limiter outcomes and verifies that the `X-RateLimit-Algorithm` header is present.
-
-The script reads these environment variables:
+It reads these environment variables:
 
 ```text
 BASE_URL
@@ -958,242 +803,246 @@ $env:FREE_KEY="<FREE_API_KEY>"
 $env:STARTER_KEY="<STARTER_API_KEY>"
 $env:GROWTH_KEY="<GROWTH_API_KEY>"
 $env:LEAKY_KEY="<LEAKY_API_KEY>"
-
+ 
 k6 run --vus 100 --duration 60s loadtest/enforcement.js
 ```
-
-Only credential values are represented as placeholders above.
-
+ 
 ---
 
-## Production Deployment
+## AWS Deployment
 
-The application is deployed on an Azure VM.
+The application runs as containers on Amazon ECS with AWS Fargate in `ap-south-1`, using managed services for state and messaging.
 
-Production services are orchestrated with:
-
-```text
-docker-compose.yml
-docker-compose.prod.yml
-```
-
-The production Compose configuration:
-
-- removes public host-port exposure for internal services
-- exposes internal services only to the Docker network
-- runs containers with restart policies
-- enables the `prod` Spring profile
-- adds an application health check
-- starts NGINX as the public reverse proxy
-
-### Production request path
+### Complete AWS architecture
 
 ```text
-Internet
-   │
-   ▼
-HTTPS :443
-   │
-   ▼
-NGINX
-   │
-   ├── rateguard.souravp.tech
-   │          │
-   │          ▼
-   │      Spring Boot :8080
-   │
-   └── grafana.souravp.tech
-              │
-              ▼
-          Grafana :3000
+                      Clients / API consumers / k6
+                                   │ HTTP :80
+                                   ▼
+┌─ AWS ap-south-1 · VPC 10.0.0.0/16 ─────────────────────────────────────────┐
+│                          Internet Gateway                                  │
+│                                   │                                        │
+│  PUBLIC SUBNETS                   ▼                                        │
+│    ┌────────────────────────────────────┐        ┌─────────────┐           │
+│    │     Application Load Balancer      │        │ NAT Gateway │──► outbound
+│    └─────────────────┬──────────────────┘        └──────▲──────┘           │
+│                      │ HTTP :8080                       │                  │
+│  PRIVATE SUBNETS     ▼                                  │                  │
+│    ┌─ ECS Fargate: rateguard-cluster ───────────────────┴───────────────┐  │
+│    │   Backend Task 1 (Spring Boot)      Backend Task 2 (Spring Boot)   │  │
+│    │        ▲                                                           │  │
+│    │        │ scrape /actuator/prometheus (app.rg.local)                │  │
+│    │   Prometheus :9090  ◄──── query (prometheus.rg.local) ──── Grafana │  │
+│    │                                                            :3000   │  │
+│    └──────┬───────────────────────┬──────────────────────┬──────────────┘  │
+│           │ :5432                 │ :6379                │ :9098 IAM + TLS │
+│           ▼                       ▼                      ▼                 │
+│    RDS PostgreSQL          ElastiCache Redis        Amazon MSK             │
+│    (Multi-AZ)              (primary + replica)      (2 brokers, KRaft)     │
+│                                                                            │
+│    Temporary SSM access host ── port forwarding ──► Grafana / Prometheus   │
+└────────────────────────────────────────────────────────────────────────────┘
+ 
+Regional services:
+  ECR              → container images pulled by ECS
+  Secrets Manager  → secrets injected at task startup
+  IAM              → task execution role and application task role
+  Cloud Map        → private DNS namespace rg.local
+  CloudWatch       → AWS service metrics and container logs
 ```
 
-HTTP traffic is redirected to HTTPS.
+### End-to-end AWS flow
 
-TLS is configured for TLS 1.2 and TLS 1.3.
+**Request enforcement (synchronous)**
 
-### NGINX protections
+1. The client sends a request with `X-Api-Key` to the load balancer over HTTP.
+2. The load balancer forwards it to a healthy backend task.
+3. The task hashes the key and reads the tenant configuration from ElastiCache, falling back to RDS on a cache miss.
+4. A Lua script on the Redis primary makes the atomic allow/deny decision, shared by both tasks.
+5. The task returns the response with rate-limit headers, or `429` when a hard limit is exceeded.
 
-The production NGINX configuration includes:
-
-- HTTP → HTTPS redirect
-- TLS termination
-- security headers
-- login endpoint rate limiting
-- Prometheus endpoint blocking
-- proxy timeouts
-- response buffering configuration
-- Grafana WebSocket support
-- NGINX version hiding
-
-The login endpoint is additionally protected at NGINX with:
+**Audit pipeline (asynchronous)**
 
 ```text
-5 requests/minute
-burst=10
-nodelay
+Backend task → MSK (rate-limit-audit) → Audit consumer → RDS PostgreSQL
+                                              │ on repeated failure
+                                              ▼
+                                     rate-limit-audit-dlt
 ```
 
+The audit consumer runs inside the backend application.
+
+**Monitoring**
+
+```text
+Backend tasks ◄── scrape ── Prometheus ◄── query ── Grafana ◄── SSM port forwarding ── Admin
+AWS services and container logs ──► CloudWatch
+```
+
+**Image delivery**
+
+```text
+Source → Docker build → ECR push → Task definition revision → ECS service deployment
+```
+
+### Services and responsibilities
+
+| AWS service | Responsibility |
+|---|---|
+| Application Load Balancer | Public entry point and health-checked traffic distribution |
+| ECS Fargate | Runs backend, Prometheus, and Grafana without managing servers |
+| ECR | Private images for backend, Prometheus, and Grafana |
+| RDS for PostgreSQL | Durable configuration, audit, and usage data |
+| ElastiCache for Redis OSS | Shared rate-limit state and tenant cache |
+| MSK | Asynchronous audit event stream |
+| Cloud Map | Private DNS discovery (`rg.local`) |
+| CloudWatch | Infrastructure metrics and container logs |
+| IAM + Secrets Manager | Workload permissions and secret injection |
+| Systems Manager | Private administrative access |
+
+### Compute
+
+| Setting | Backend | Prometheus / Grafana |
+|---|---|---|
+| CPU / memory per task | 1 vCPU / 2 GiB | 0.25 vCPU / 512 MiB each |
+| Desired tasks | 2 | Separate ECS services |
+| Networking | Private subnets, no public IP | Private subnets |
+
+The backend tasks span two Availability Zones. Deployment circuit breaker with rollback and AZ rebalancing are enabled. Autoscaling is not configured.
+
+### Load balancer
+
+| Setting | Value |
+|---|---|
+| Listener | HTTP :80 |
+| Target group | HTTP :8080, IP targets |
+| Health check | `/actuator/health`, expects `200` |
+
+### Data services
+
+| Service | Configuration |
+|---|---|
+| RDS | PostgreSQL 16.16, `db.m7g.large`, 100 GiB gp3, Multi-AZ, encrypted, private, 1-day backups, deletion protection off |
+| ElastiCache | `cache.t4g.small`, 1 shard, primary + replica, Multi-AZ automatic failover, encrypted at rest, TLS off |
+| MSK | Kafka 3.9.x (KRaft), 2 × `kafka.m7g.large`, 100 GiB per broker, IAM auth on port 9098, TLS, private |
+
+### Networking
+
+A dedicated VPC (`10.0.0.0/16`) has three public and three private subnets. Private resources reach the internet through a single NAT Gateway, which is a single-AZ dependency accepted for the demo.
+
+### Service discovery
+
+| DNS name | Used by |
+|---|---|
+| `app.rg.local` | Prometheus, to scrape backend tasks |
+| `prometheus.rg.local` | Grafana datasource |
+
+### Deployment workflow
+
+Resources were provisioned manually with the AWS CLI and console (no Terraform or CloudFormation).
+
+1. Build the application and run tests locally.
+2. Build the backend, Prometheus, and Grafana Docker images.
+3. Authenticate to ECR and push the image tags.
+4. Register or update ECS task definitions (image, CPU/memory, environment, secrets, IAM roles, `awslogs`).
+5. Deploy ECS services into private subnets with security groups and Cloud Map registration.
+6. Route public traffic through the load balancer target group.
+7. Validate Flyway migrations, database connectivity, Redis enforcement, MSK publishing, and API responses.
+8. Open Grafana and Prometheus through SSM port forwarding.
+9. Run k6 and inspect CloudWatch and Grafana for the same time window.
+
+Pushing a new image to ECR does not update running tasks. A new task definition revision must reference it and be deployed.
+
+### Deployment validation
+
+- `/actuator/health` returned `200` and the OpenAPI documentation was accessible.
+- The audit API returned both allowed and denied decisions for a tenant.
+- Requests were observed reaching both backend tasks, with quota state shared between them.
+
+### Teardown
+
+1. Stop load generation and export metrics, logs, and other evidence.
+2. Scale down or delete ECS services and remove temporary SSM access resources.
+3. Delete the load balancer, target group, and Cloud Map registrations.
+4. Delete MSK, ElastiCache, and RDS once their data is no longer needed.
+5. Remove the NAT Gateway, release its Elastic IP, then remove network resources.
+6. Remove ECR images, log groups, IAM roles and policies, and secrets.
+
+The demonstration environment was decommissioned after testing.
+Resource deletion was verified using AWS CLI. Local source code,
+deployment configurations, and benchmark evidence were retained.
+ 
 ---
 
 ## CI/CD
 
-GitHub Actions is configured in:
-
-```text
-.github/workflows/ci.yml
-```
-
-### Build and test workflow
-
-For pushes and pull requests targeting `main`, the pipeline:
+GitHub Actions is configured in `.github/workflows/ci.yml`. For pushes and pull requests targeting `main`, the pipeline:
 
 1. Checks out the repository.
 2. Sets up Java 21 using Temurin.
 3. Starts PostgreSQL as a GitHub Actions service.
-4. Runs:
-
-```bash
-./mvnw -B verify
-```
-
+4. Runs `./mvnw -B verify`.
 5. Builds the Docker image.
 6. Uploads Maven test reports.
 
-### Production deployment workflow
-
-A successful `build-and-test` job is followed by the deployment job for pushes to `main`.
-
-The deployment workflow:
-
-1. Authenticates to Azure.
-2. Invokes an Azure VM command.
-3. Fetches and resets the VM repository to `origin/main`.
-4. Validates the production environment file.
-5. Validates the Docker Compose configuration.
-6. Rebuilds and restarts the production stack.
-7. Checks that `rl-app` is running.
-8. Calls the production health endpoint.
-9. Fails the deployment if the health check fails.
-
-The current CI/CD workflow is passing on `main` and includes build, test, and VM deployment.
-
+AWS deployment is currently a manual step (see [Deployment workflow](#deployment-workflow)).
+ 
 ---
 
-## Production Validation
+## AWS Benchmark Results
 
-The current production deployment was load-tested against the live Azure VM through:
+k6 ran from a Fedora workstation against the public load balancer endpoint. Each run had 20 seconds of ramp-up, 2 minutes of steady state, and 20 seconds of ramp-down.
 
-```text
-https://rateguard.souravp.tech
-```
+| Metric | 100 VUs | 150 VUs | 300 VUs |
+|---|---:|---:|---:|
+| Total requests | 75,661 | 113,918 | 234,514 |
+| Throughput | 472.65 req/s | 711.67 req/s | 1,464.33 req/s |
+| Average latency | 184.62 ms | 183.87 ms | 178.87 ms |
+| p50 latency | 203.24 ms | 201.98 ms | 200.19 ms |
+| p90 latency | 209.19 ms | 212.46 ms | 216.58 ms |
+| p95 latency | 211.46 ms | 217.21 ms | 240.22 ms |
+| p99 latency | 240.84 ms | 385.76 ms | 319.52 ms |
+| Max latency | 629.26 ms | 433.32 ms | 641.39 ms |
+| HTTP request failures | 0% | 0% | 0% |
+| Checks passed | 100% | 100% | 100% |
 
-The production tests were executed with k6 at:
+Across all three runs, **424,093 requests** completed and **848,186 checks** passed.
 
-```text
-1 VU
-50 VU
-100 VU
-150 VU
-```
+### Reading the results
 
-Each load level ran for 60 seconds.
+- Throughput rose roughly in proportion to concurrency; 300 VUs delivered about 2.06× the throughput of 150 VUs.
+- Average latency stayed near 179–185 ms.
+- Tail latency did not increase monotonically: p99 at 150 VUs was higher than at 300 VUs.
+- Latency is end-to-end as seen by k6, including the network path to `ap-south-1`. It is not Redis/Lua execution time.
+- `200` and `429` both count as success, so throughput includes rejected requests, and 0% failures means no unexpected HTTP or transport errors.
 
-### Production results
-
-| Load | Requests | Throughput | HTTP p50 | HTTP p95 | HTTP p99 | Redis/Lua p50 | Redis/Lua p95 | Redis/Lua p99 | HTTP Errors |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 VU | 460 | 7.66 req/s | 128.24 ms | 145.61 ms | 162.38 ms | ~0.6–1.1 ms | ~2.0–2.6 ms | ~3.5 ms | 0% |
-| 50 VU | 22,529 | 374.67 req/s | 124.19 ms | 175.02 ms | 310.76 ms | ~1–4 ms | ~11 ms | ~21 ms | 0% |
-| 100 VU | 43,703 | 726.41 req/s | 125.59 ms | 207.25 ms | 286.74 ms | ~0.8–1 ms | ~5–6 ms | ~10 ms | 0% |
-| 150 VU | 60,229 | 1,001.24 req/s | 128 ms | 282 ms | 337 ms | ~1–2 ms | ~8 ms | ~13–14 ms | 0% |
-
-Across all production tests:
-
-- **126,961 HTTP requests completed**
-- **253,382 functional checks passed**
-- **0% HTTP failure rate**
-- No connection-refused errors were observed
-- No timeout errors were observed
-- No out-of-memory condition was observed
-- No Redis failover events were observed
-- Kafka audit processing drained after the tests without persistent backlog
-- Grafana dashboard panels were verified
-
-### HTTP vs. Redis/Lua latency
-
-The **HTTP latency** above is end-to-end request latency observed by k6. It includes the production request path through HTTPS, NGINX, Spring Boot, rate-limit enforcement, and the rest of the request processing.
-
-The **Redis/Lua latency** is the rate-limiter hot-path timing exposed through the application's Prometheus/Grafana metrics. It measures the Redis-backed enforcement operation separately from the end-to-end HTTP request.
-
-At the highest tested production load of **150 VUs**, the measured values were:
-
-- HTTP p50: **128 ms**
-- HTTP p95: **282 ms**
-- HTTP p99: **337 ms**
-- Redis/Lua p50: **~1–2 ms**
-- Redis/Lua p95: **~8 ms**
-- Redis/Lua p99: **~13–14 ms**
-
-These are reported as measured values from the production load-test report. No latency target is claimed.
-
-### Production stability conclusion
-
-The production load tests showed that the deployed system remained **stable throughout the tested 1–150 VU range**.
-
-Across all four production load levels, the system recorded **0% HTTP errors** and **100% functional validation checks passed**. The tests also showed no connection-refused errors, timeout errors, Redis failover events, or persistent Kafka backlog.
-
-The results demonstrate successful request processing, correct rate-limit validation, healthy cache behavior, and a functioning asynchronous audit pipeline under the tested production load.
-
-The results are reported as measured; no latency target is claimed here.
-
+These are short closed-loop tests from one load generator. They are not a capacity ceiling, an endurance test, or a production SLA.
+ 
 ---
 
 ## Local Validation
 
-### Local load-test results
+A separate load test was run against the Dockerized local deployment:
 
-A separate load test was run against the Dockerized local deployment with:
+| Load | Duration | Requests | Throughput | HTTP p50 | HTTP p95 | HTTP p99 | HTTP Errors |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 VUs | 60 s | 562,909 | ~9,380 req/s | 9.93 ms | 16.91 ms | 22.01 ms | 0% |
 
-```text
-100 VUs
-60 seconds
-```
-
-The measured result was:
-
-| Load | Requests | Throughput | HTTP p50 | HTTP p95 | HTTP p99 | HTTP Errors |
-|---:|---:|---:|---:|---:|---:|---:|
-| 100 VUs | 562,909 | ~9,380 req/s | 9.93 ms | 16.91 ms | 22.01 ms | 0% |
-
-The local test completed with **0% failures**.
-
-The local benchmark is useful for validating the behavior and performance of the Dockerized development stack. It is separate from the production validation results and should not be interpreted as a production-capacity guarantee.
-
+This validates the behavior and performance of the local development stack. It is separate from the AWS results and should not be interpreted as a cloud capacity guarantee.
+ 
 ---
 
 ## Project Structure
 
 ```text
 distributed-rate-limiter/
-├── .github/
-│   └── workflows/
-│       └── ci.yml
-│
-├── grafana/
-│   └── provisioning/
-│       ├── dashboards/
-│       │   ├── dashboard-provider.yml
-│       │   └── rate-limiter-dashboard.json
-│       └── datasources/
-│           └── prometheus.yml
-│
-├── loadtest/
-│   └── enforcement.js
-│
-├── nginx/
-│   └── nginx.conf
-│
+├── .github/workflows/ci.yml
+├── grafana/provisioning/
+│   ├── dashboards/
+│   │   ├── dashboard-provider.yml
+│   │   └── rate-limiter-dashboard.json
+│   └── datasources/prometheus.yml
+├── loadtest/enforcement.js
 ├── src/
 │   ├── main/
 │   │   ├── java/com/ratelimiter/
@@ -1204,7 +1053,6 @@ distributed-rate-limiter/
 │   │   │   │   ├── RateLimitAlgorithm.java
 │   │   │   │   ├── SlidingWindowAlgorithm.java
 │   │   │   │   └── TokenBucketAlgorithm.java
-│   │   │   │
 │   │   │   ├── config/
 │   │   │   │   ├── AsyncConfig.java
 │   │   │   │   ├── KafkaConfig.java
@@ -1212,7 +1060,6 @@ distributed-rate-limiter/
 │   │   │   │   ├── PasswordConfig.java
 │   │   │   │   ├── RedisConfig.java
 │   │   │   │   └── SecurityConfig.java
-│   │   │   │
 │   │   │   ├── controller/
 │   │   │   │   ├── AuditController.java
 │   │   │   │   ├── AuthController.java
@@ -1220,48 +1067,38 @@ distributed-rate-limiter/
 │   │   │   │   ├── TenantController.java
 │   │   │   │   ├── TestingController.java
 │   │   │   │   └── UsageController.java
-│   │   │   │
 │   │   │   ├── domain/
 │   │   │   │   ├── entity/
 │   │   │   │   └── enums/
-│   │   │   │
 │   │   │   ├── dto/
 │   │   │   │   ├── internal/
 │   │   │   │   ├── request/
 │   │   │   │   └── response/
-│   │   │   │
 │   │   │   ├── exception/
 │   │   │   ├── filter/
 │   │   │   ├── repository/
-│   │   │   └── service/
-│   │   │       └── audit/
-│   │   │
+│   │   │   └── service/audit/
 │   │   └── resources/
 │   │       ├── application.yml
 │   │       ├── application-docker.yml
-│   │       ├── db/
-│   │       │   └── migration/
+│   │       ├── db/migration/
 │   │       └── lua/
 │   │           ├── fixed_window.lua
 │   │           ├── sliding_window.lua
 │   │           ├── token_bucket.lua
 │   │           └── leaky_bucket.lua
-│   │
-│   └── test/
-│       └── java/com/ratelimiter/
-│           ├── algorithm/
-│           ├── controller/
-│           ├── filter/
-│           └── service/
-│
+│   └── test/java/com/ratelimiter/
+│       ├── algorithm/
+│       ├── controller/
+│       ├── filter/
+│       └── service/
 ├── Dockerfile
 ├── docker-compose.yml
-├── docker-compose.prod.yml
 ├── env.example
 ├── pom.xml
 └── prometheus.yml
 ```
-
+ 
 ---
 
 ## Engineering Decisions
@@ -1276,9 +1113,7 @@ The rate-limit decision and state mutation need to be atomic. Lua scripts keep t
 
 ### PostgreSQL outside the hot path
 
-Tenant configuration and persistent audit information belong in PostgreSQL, while runtime enforcement state belongs in Redis.
-
-Tenant configuration is cached in Redis so repeated requests do not require a PostgreSQL lookup.
+Tenant configuration and persistent audit information belong in PostgreSQL, while runtime enforcement state belongs in Redis. Caching tenant configuration avoids a PostgreSQL lookup on repeated requests.
 
 ### Kafka for asynchronous auditing
 
@@ -1296,6 +1131,18 @@ Integration tests use real Redis, PostgreSQL, and Kafka containers rather than r
 
 The application enables Java virtual threads through Spring Boot configuration, allowing request handling to use Java 21's lightweight concurrency model.
 
+### ECS Fargate for compute
+
+Fargate runs the containers without servers to patch or size. Running two backend tasks exercises the core design claim: separate instances enforce one shared quota.
+
+### Managed data services
+
+RDS, ElastiCache, and MSK move database, cache, and broker operations to AWS, and keep all state outside the application tasks so tasks can be replaced freely.
+
+### Private by default
+
+Only the load balancer is internet-facing. Service discovery replaces hard-coded task IPs, and monitoring is reached through SSM instead of public ingress.
+ 
 ---
 
 ## Algorithm Trade-offs
@@ -1308,39 +1155,33 @@ The application enables Java virtual threads through Spring Boot configuration, 
 | Leaky Bucket | Smooths request admission | Queue capacity and drain rate determine behavior |
 
 The repository contains a dedicated boundary comparison test for Fixed Window and Sliding Window behavior.
-
+ 
 ---
 
-## Limitations and Scope
+## Limitations and Production Gaps
 
-This repository focuses on the backend rate-limiting platform, including:
+The AWS environment was built as a demonstration. The following would need to change for production.
 
-- distributed enforcement
-- tenant management
-- quota configuration
-- quota overrides
-- audit pipeline
-- usage aggregation
-- security
-- observability
-- production deployment
-- CI/CD
+| Area | Demo setting | Production consideration |
+|---|---|---|
+| Public transport | HTTP only | ACM certificate, HTTPS listener, HTTP redirect |
+| Redis transport | TLS disabled | Enable TLS and update the client configuration |
+| Login protection | No rate limit on the login endpoint documented | AWS WAF rate rule or application-level limit |
+| Actuator exposure | Permitted by the application | Block `/actuator/prometheus` from public traffic |
+| Kafka durability | 2 brokers, RF=1 | Higher replication factor, min ISR, broker-failure tests |
+| NAT | Single gateway | Multi-AZ NAT or VPC endpoints |
+| Scaling | 2 fixed tasks | ECS Service Auto Scaling, tested under load |
+| Benchmarking | 2 min 40 s per level | Soak tests and repeated runs |
+| Recovery | 1-day backups, no deletion protection | Defined recovery objectives and restore tests |
+| Observability | Short retention | Alerting and durable retention |
+| Secrets | No rotation cadence defined | Rotation with application testing |
+| Infrastructure | Manual provisioning | Terraform, CloudFormation, or CDK |
 
-The current production validation results represent the tested Azure deployment and tested concurrency range. They should not be interpreted as a universal capacity guarantee for every VM size, network condition, traffic pattern, tenant population, or deployment topology.
-
----
-
-## Useful Production Links
-
-- **Production API:** https://rateguard.souravp.tech/
-- **Swagger / OpenAPI:** https://rateguard.souravp.tech/swagger-ui/index.html
-- **Grafana:** https://grafana.souravp.tech
-- **GitHub Repository:** https://github.com/souravprajapati24/distributed-rate-limiter
-
-Authentication is required for protected administrative APIs and Grafana.
-
+The benchmarks do not establish autoscaling, failover recovery, broker-failure tolerance, long-term stability, or production readiness.
+ 
 ---
 
 ## License
 
 This project is maintained as a portfolio/backend engineering project.
+ 
